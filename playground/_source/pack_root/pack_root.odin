@@ -235,32 +235,80 @@ read_dir :: proc(path: string) -> []os.File_Info {
 	return infos
 }
 
-// The string literals of the `#load("...")` expressions in a source file
+// The string literals and constants of the `#load("...")` expressions in a source file
 load_paths :: proc(text: string) -> [dynamic]string {
 	paths := make([dynamic]string, context.temp_allocator)
-	text := text
+	rest_text := text
 	for {
-		i := strings.index(text, "#load")
+		i := strings.index(rest_text, "#load")
 		if i < 0 {
 			break
 		}
-		text = text[i+len("#load"):]
-		rest := strings.trim_left_space(text)
+		rest_text = rest_text[i+len("#load"):]
+		// Skips the rest of the directive's name, so that `#load_directory("dir")`
+		// and `#load_hash("file", "crc32")` give their paths like `#load` does
+		for len(rest_text) > 0 && is_identifier_byte(rest_text[0]) {
+			rest_text = rest_text[1:]
+		}
+		rest := strings.trim_left_space(rest_text)
 		if !strings.has_prefix(rest, "(") {
 			continue
 		}
 		rest = strings.trim_left_space(rest[1:])
-		if !strings.has_prefix(rest, "\"") {
+		if path, ok := string_literal_prefix(rest); ok {
+			append(&paths, path)
 			continue
 		}
-		rest = rest[1:]
-		end := strings.index_byte(rest, '"')
-		if end < 0 {
+		name_end := 0
+		for name_end < len(rest) && is_identifier_byte(rest[name_end]) {
+			name_end += 1
+		}
+		if name_end == 0 {
 			continue
 		}
-		append(&paths, rest[:end])
+		if path, ok := constant_string(text, rest[:name_end]); ok {
+			append(&paths, path)
+		}
 	}
 	return paths
+}
+
+is_identifier_byte :: proc(c: u8) -> bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+string_literal_prefix :: proc(s: string) -> (string, bool) {
+	if !strings.has_prefix(s, "\"") {
+		return "", false
+	}
+	end := strings.index_byte(s[1:], '"')
+	if end < 0 {
+		return "", false
+	}
+	return s[1:1+end], true
+}
+
+constant_string :: proc(text, name: string) -> (string, bool) {
+	rest := text
+	for {
+		i := strings.index(rest, name)
+		if i < 0 {
+			return "", false
+		}
+		before_ok := i == 0 || !is_identifier_byte(rest[i-1])
+		after := rest[i+len(name):]
+		rest = after
+		if !before_ok || (len(after) > 0 && is_identifier_byte(after[0])) {
+			continue
+		}
+		after = strings.trim_left_space(after)
+		if !strings.has_prefix(after, "::") {
+			continue
+		}
+		if path, ok := string_literal_prefix(strings.trim_left_space(after[2:])); ok {
+			return path, true
+		}
+	}
 }
 
 // Adds a source file if the target rules allow it, together with the files it
@@ -278,15 +326,24 @@ add_source :: proc(p: ^Packer, disk_root, disk_path, pack_root, pack_path: strin
 	if !add_file(p, pack_path, data) {
 		return true
 	}
-	// Files referenced by `#load("...")`
+
+	// Files referenced by `#load("...") or a folder references by `#load_directory`
 	for loaded in load_paths(string(data)) {
 		loaded_disk := join(filepath.dir(disk_path), loaded)
 		loaded_rel, rel_err := filepath.rel(disk_root, loaded_disk, context.temp_allocator)
-		if rel_err != nil || strings.has_prefix(loaded_rel, "..") || !os.is_file(loaded_disk) {
+		if rel_err != nil || strings.has_prefix(loaded_rel, "..") {
 			continue
 		}
 		loaded_pack := loaded_rel if pack_root == "" else fmt.tprintf("%s/%s", pack_root, loaded_rel)
-		add_file(p, loaded_pack, read_file(loaded_disk))
+		if os.is_dir(loaded_disk) {
+			for info in read_dir(loaded_disk) {
+				if info.type != .Directory {
+					add_file(p, fmt.tprintf("%s/%s", loaded_pack, info.name), read_file(info.fullpath))
+				}
+			}
+		} else if os.is_file(loaded_disk) {
+			add_file(p, loaded_pack, read_file(loaded_disk))
+		}
 	}
 	return true
 }
